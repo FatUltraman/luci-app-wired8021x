@@ -1,0 +1,23 @@
+# Built packages and local test data.
+*.apk
+*.ipk
+*.tar.gz
+/build/
+/dist/
+/work/
+__pycache__/
+
+# Local device configuration, credentials and backups.
+.env
+.env.*
+*.conf
+*.pem
+*.crt
+*.key
+*.p12
+*.pfx
+id_ed25519
+id_rsa
+authorized_keys
+**/wired8021x-before.*/
+**/wired8021x-luci/

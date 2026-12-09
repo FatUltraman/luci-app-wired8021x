@@ -1,0 +1,24 @@
+{
+  "luci-app-wired8021x": {
+    "description": "Manage the wired 802.1X supplicant",
+    "read": {
+      "ubus": {
+        "luci.wired8021x": [
+          "status",
+          "logs"
+        ]
+      }
+    },
+    "write": {
+      "ubus": {
+        "luci.wired8021x": [
+          "settings",
+          "save",
+          "setInterface",
+          "control",
+          "restore"
+        ]
+      }
+    }
+  }
+}

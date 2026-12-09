@@ -1,0 +1,13 @@
+# Complete these values locally. Keep the populated file root-owned and mode 0600.
+ctrl_interface=/var/run/wpa_supplicant-wan
+ap_scan=0
+
+network={
+	key_mgmt=IEEE8021X
+	eap=PEAP
+	identity=""
+	password=""
+	ca_cert="/etc/wired8021x-ca/example-ca.pem"
+	domain_match="radius.example.invalid"
+	phase2="auth=MSCHAPV2"
+}

@@ -1,0 +1,15 @@
+{
+  "admin/network/wired8021x": {
+    "title": "有线802.1X",
+    "order": 85,
+    "action": {
+      "type": "view",
+      "path": "network/wired8021x"
+    },
+    "depends": {
+      "acl": [
+        "luci-app-wired8021x"
+      ]
+    }
+  }
+}

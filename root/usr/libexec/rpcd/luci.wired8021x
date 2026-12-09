@@ -1,0 +1,348 @@
+#!/usr/bin/ucode
+'use strict';
+import * as fs from 'fs';
+
+const CONF = '/etc/wpa_supplicant-wan.conf';
+const INIT = '/etc/init.d/wired8021x';
+const CTRL = '/var/run/wpa_supplicant-wan';
+const DIR = '/etc/wired8021x-luci';
+const CA = '/etc/wired8021x-ca';
+const BASE = DIR + '/original';
+const MARK = DIR + '/restoring';
+const schema = {
+	status: {}, logs: {}, settings: {},
+	save: { revision: '', identity: '', password: '', ca: '', domain: '' },
+	setInterface: { revision: '', device: '' }, control: { action: '' }, restore: {}
+};
+let failure = 'internal';
+function need(ok, code) {
+	if (!ok) { failure = code; die(code); }
+}
+function trusted(path, kind) {
+	let s = fs.lstat(path);
+	return s && s.type == kind && s.uid == 0 && !(s.mode & 0022) &&
+		(kind != 'file' || s.nlink == 1) ? s : null;
+}
+function regular(path, maxlen) {
+	let s = trusted(path, 'file');
+	need(s && s.size > 0 && s.size <= maxlen, 'layout');
+	let data = fs.readfile(path);
+	need(type(data) == 'string' && length(data) == s.size, 'io');
+	return data;
+}
+function cmd(command) {
+	let p = fs.popen('{ ' + command + '; } 2>/dev/null', 'r');
+	need(p, 'service');
+	let out = p.read('all');
+	let rc = p.close();
+	return { out: out || '', rc };
+}
+function init(action) {
+	need(index(['start','stop','restart','enable','disable','enabled'], action) >= 0, 'input');
+	let script = trusted(INIT,'file');
+	need(script && (script.mode & 0100), 'layout');
+	return cmd(INIT + ' ' + action).rc;
+}
+function validDev(d) {
+	return type(d) == 'string' && match(d, /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$/);
+}
+function daemon() {
+	let r = cmd("/bin/ubus -t 2 call service list '{\"name\":\"wired8021x\"}'");
+	need(r.rc == 0, 'service');
+	let service = json(r.out)?.wired8021x;
+	let running = false, activeDevice = null;
+	for (let name, inst in (service?.instances || {})) {
+		if (inst.running !== true) continue;
+		running = true;
+		let args = inst.command || [], i = index(args,'-i');
+		if (args[0] == '/usr/sbin/wpa_supplicant' && i >= 0 && validDev(args[i+1]))
+			activeDevice = args[i+1];
+	}
+	return { running, activeDevice, boot: init('enabled') == 0 };
+}
+function wpa(device, action) {
+	return cmd('/usr/sbin/wpa_cli -p '+CTRL+' -i '+device+' '+action);
+}
+function waitService(running, device, boot) {
+	for (let i = 0; i < 12; i++) {
+		let actual = daemon();
+		if (actual.running == running && (boot == null || actual.boot == boot) &&
+			(!running || (actual.activeDevice == device && trim(wpa(device,'ping').out) == 'PONG')))
+			return;
+		sleep(150);
+	}
+	need(false,'service');
+}
+function eligible(d) {
+	if (!validDev(d) || index(['lo','eth1','br-lan'], d) >= 0) return false;
+	let p = '/sys/class/net/' + d;
+	return trim(fs.readfile(p+'/type') || '') == '1' &&
+		!fs.lstat(p+'/master') && !fs.lstat(p+'/bridge') &&
+		!fs.lstat(p+'/wireless') && !fs.lstat(p+'/phy80211');
+}
+function serviceLayout() {
+	let source = regular(INIT, 24576);
+	let lines = split(source, '\n'), hits = [];
+	need(index(source, '/usr/sbin/wpa_supplicant') >= 0 &&
+		index(source, CONF) >= 0 && index(source, '-D wired') >= 0, 'layout');
+	for (let i = 0; i < length(lines); i++) {
+		// Accept the existing procd command, in its split or single-line form.
+		let m = match(lines[i], /^([ \t]*procd_(set|append)_param[ \t]+command[ \t]+(\/usr\/sbin\/wpa_supplicant[ \t]+(-D[ \t]+wired[ \t]+)?)?-i[ \t]+)([A-Za-z0-9_.-]+)(([ \t]+-c[ \t]+\/etc\/wpa_supplicant-wan\.conf)?[ \t]*)$/);
+		if (m) push(hits, { i, before: m[1], device: m[5], after: m[6] });
+	}
+	need(length(hits) == 1 && validDev(hits[0].device), 'layout');
+	return { lines, binding: hits[0] };
+}
+function profile() {
+	let source = regular(CONF, 65536), lines = split(source, '\n');
+	let fields = {}, values = {}, inside = false, end = -1, ctrl = null;
+	for (let i = 0; i < length(lines); i++) {
+		let l = trim(lines[i]);
+		if (!length(l) || substr(l,0,1) == '#') continue;
+		if (match(l, /^network[ \t]*=[ \t]*\{[ \t]*(#.*)?$/)) {
+			need(!inside && end < 0, 'layout'); inside = true; continue;
+		}
+		if (match(l, /^\}[ \t]*(#.*)?$/)) {
+			need(inside, 'layout'); inside = false; end = i; continue;
+		}
+		let m = match(l, /^([A-Za-z0-9_]+)[ \t]*=[ \t]*(.+)$/);
+		need(m && m[1] != 'include' && m[1] != 'network', 'layout');
+		if (inside) {
+			need(fields[m[1]] == null, 'layout');
+			fields[m[1]] = i; values[m[1]] = m[2];
+		}
+		else if (m[1] == 'ctrl_interface') {
+			need(ctrl == null, 'layout'); ctrl = trim(split(m[2], '#')[0]);
+		}
+	}
+	need(!inside && end >= 0 && ctrl == CTRL &&
+		match(values.eap || '', /^PEAP([ \t]*#.*)?$/) &&
+		match(values.key_mgmt || '', /^IEEE8021X([ \t]*#.*)?$/) &&
+		match(values.phase2 || '', /^"auth=MSCHAPV2"([ \t]*#.*)?$/i), 'layout');
+	return { lines, fields, values, end };
+}
+function rev() {
+	let v = [];
+	for (let path in [CONF,INIT]) {
+		let s = fs.lstat(path);
+		push(v, join('.', [s.inode,s.size,s.mtime,s.ctime]));
+	}
+	return join('-', v);
+}
+function cert(name) {
+	if (type(name) != 'string' || length(name)>100 ||
+		!match(name, /^[A-Za-z0-9][A-Za-z0-9_.-]*\.(pem|crt)$/) || !trusted(CA,'directory'))
+		return false;
+	let path = CA + '/' + name, st = trusted(path,'file');
+	if (!st || st.size <= 0 || st.size > 131072) return false;
+	let pem = trim(fs.readfile(path) || '');
+	// File selection is restricted to administrator-provisioned certificate bundles.
+	return !!match(pem, /^(-----BEGIN CERTIFICATE-----[ \t\r\n]+[A-Za-z0-9+\/=\r\n]+-----END CERTIFICATE-----[ \t\r\n]*)+$/);
+}
+function dns(name) {
+	if (!length(name) || length(name)>253 || index(name,'.')<0) return false;
+	for (let label in split(name,'.'))
+		if (!match(label,/^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/)) return false;
+	return true;
+}
+function safeWord(value) {
+	if (type(value) != 'string' || length(value)>253) return false;
+	for (let i=0; i<length(value); i++)
+		if (ord(value,i)<32 || ord(value,i)==127) return false;
+	return true;
+}
+function configuredText(raw, maxlen) {
+	if (!raw) return null;
+	let quoted = match(raw, /^"(.*)"[ \t]*(#.*)?$/);
+	let hex = match(raw, /^([a-fA-F0-9]+)[ \t]*(#.*)?$/);
+	let value = quoted ? quoted[1] : hex && length(hex[1]) % 2 == 0 ? hexdec(hex[1]) : null;
+	if (type(value) != 'string' || length(value) > maxlen) return null;
+	for (let i = 0; i < length(value); i++)
+		if (ord(value,i) < 32 || ord(value,i) == 127) return null;
+	return value;
+}
+function settings() {
+	let revision = rev(), p = profile();
+	need(revision == rev(), 'stale');
+	// Return the allowlisted display fields only. Passwords are write-only.
+	return {
+		ok:true, revision,
+		identity:configuredText(p.values.identity,253),
+		caPath:configuredText(p.values.ca_cert,1024),
+		domainMatch:configuredText(p.values.domain_match,1024),
+		domainSuffixMatch:configuredText(p.values.domain_suffix_match,1024)
+	};
+}
+function atomic(path, content, mode) {
+	// Parent is root-owned and not writable by other users. Lock serializes writers.
+	let temp = path + '.wired8021x-new';
+	if (fs.lstat(temp)) {
+		need(trusted(temp,'file') && fs.unlink(temp), 'io');
+	}
+	let f = fs.open(temp, 'wxe', 0600);
+	need(f, 'io');
+	let n = f.write(content), flushed = f.flush(), closed = f.close();
+	if (n != length(content) || !flushed || !closed ||
+		!fs.chmod(temp, mode) || !fs.rename(temp, path)) {
+		fs.unlink(temp); need(false, 'io');
+	}
+}
+function lockState() {
+	if (!fs.lstat(DIR)) fs.mkdir(DIR,0700);
+	let s = trusted(DIR,'directory');
+	need(s && s.mode == 0700, 'storage');
+	let path = DIR+'/lock';
+	need(!fs.lstat(path) || trusted(path,'file'), 'storage');
+	let lock = fs.open(path,'ae',0600);
+	need(lock && lock.lock('xn'), 'busy');
+	return lock;
+}
+function validSnapshot() {
+	let s = trusted(BASE,'directory');
+	if (!s || s.mode != 0700) return false;
+	for (let name in ['config','init','state','checksums']) {
+		s = trusted(BASE+'/'+name,'file');
+		if (!s || s.mode != 0600 || !s.size) return false;
+	}
+	return cmd('cd '+BASE+' && sha256sum -c checksums').rc == 0;
+}
+function backup() {
+	if (fs.lstat(BASE)) {
+		need(validSnapshot(), 'storage');
+		return;
+	}
+	let tmp = DIR+'/preparing';
+	if (!fs.lstat(tmp)) fs.mkdir(tmp,0700);
+	need(trusted(tmp,'directory'), 'storage');
+	let state = daemon();
+	need(!state.running || state.activeDevice == serviceLayout().binding.device, 'running_interface');
+	atomic(tmp+'/config',regular(CONF,65536),0600);
+	atomic(tmp+'/init',regular(INIT,24576),0600);
+	atomic(tmp+'/state',sprintf('%J',state),0600);
+	let hashes = cmd('cd '+tmp+' && sha256sum config init state');
+	need(hashes.rc == 0, 'io'); atomic(tmp+'/checksums',hashes.out,0600);
+	need(fs.rename(tmp,BASE) && system(['/bin/sync']) == 0, 'io');
+}
+function restore() {
+	need(validSnapshot(), 'backup');
+	let cfg = regular(BASE+'/config',65536), script = regular(BASE+'/init',24576);
+	let s = json(regular(BASE+'/state',1024));
+	need(type(s.running)=='bool' && type(s.boot)=='bool' &&
+		(!s.running || validDev(s.activeDevice)), 'backup');
+	atomic(MARK,'1\n',0600);
+	need(system(['/bin/sync']) == 0, 'io');
+	atomic(CONF,cfg,0600);
+	atomic(INIT,script,0755);
+	need(init(s.boot ? 'enable':'disable') == 0, 'service');
+	need(init(s.running ? 'restart':'stop') == 0, 'service');
+	waitService(s.running,s.activeDevice,s.boot);
+	need(system(['/bin/sync']) == 0 && fs.unlink(MARK), 'io');
+}
+function info() {
+	let l = serviceLayout(), p = profile(), s = daemon(), dev = l.binding.device;
+	let pae = 'UNKNOWN', port = 'UNKNOWN', eap = 'UNKNOWN';
+	let available = false;
+	if (s.running && s.activeDevice) {
+		let r = wpa(s.activeDevice,'status');
+		if (r.rc == 0) {
+			for (let line in split(r.out,'\n')) {
+				let m = match(line,/^Supplicant PAE state=(AUTHENTICATED|AUTHENTICATING|HELD|CONNECTING|DISCONNECTED|LOGOFF|RESTART)$/);
+				if (m) { pae = m[1]; available = true; }
+				m = match(line,/^suppPortStatus=(Authorized|Unauthorized)$/);
+				if (m) { port = m[1]; available = true; }
+				m = match(line,/^EAP state=(SUCCESS|FAILURE|IDLE|DISABLED|RECEIVED|SEND_RESPONSE|METHOD)$/);
+				if (m) { eap = m[1]; available = true; }
+			}
+		}
+	}
+	return { ok:true, running:s.running, boot:s.boot, device:dev, activeDevice:s.activeDevice, revision:rev(),
+		pae, port, eap, available, devices:sort(filter(fs.lsdir('/sys/class/net') || [], eligible)),
+		certs:sort(filter(fs.lsdir(CA) || [],cert)), hasIdentity:p.fields.identity != null,
+		hasPassword:p.fields.password != null, hasCA:p.fields.ca_cert != null,
+		hasDomain:p.fields.domain_match != null || p.fields.domain_suffix_match != null,
+		privateConfig:fs.lstat(CONF).mode == 0600, backup:validSnapshot(),
+		recovering:!!fs.lstat(MARK) };
+}
+function logs() {
+	let configured = serviceLayout().binding.device;
+	let device = daemon().activeDevice || configured;
+	let out = cmd('/sbin/logread -l 300');
+	need(out.rc == 0, 'logs');
+	let events = [];
+	for (let line in split(out.out,'\n')) {
+		let m = match(line, /^([A-Z][a-z]{2} [A-Z][a-z]{2} +[0-9]{1,2} [0-9:]{8} [0-9]{4}) [a-z0-9.]+ (wpa_supplicant|wired8021x)(\[[0-9]+\])?: ([A-Za-z0-9_.-]+): (CTRL-EVENT-(EAP-STARTED|EAP-SUCCESS|EAP-FAILURE|EAP-TLS-CERT-ERROR|CONNECTED|DISCONNECTED))([ \t]|$)/);
+		if (m && m[4] == device) push(events,{time:m[1],event:m[5]});
+	}
+	return {ok:true, events:slice(events,-30)};
+}
+function edit(a,p) {
+	need(safeWord(a.identity) && safeWord(a.password), 'input');
+	let edits = {};
+	if (length(a.identity)) edits.identity = hexenc(a.identity);
+	if (length(a.password)) edits.password = hexenc(a.password);
+	if (length(a.ca) || length(a.domain)) {
+		need(cert(a.ca) && dns(a.domain), 'certificate');
+		edits.ca_cert = '"' + CA + '/' + a.ca + '"';
+		edits.domain_match = '"' + lc(a.domain) + '"';
+		// Keep other verification restrictions in the existing network block.
+	}
+	let add = [];
+	for (let k in edits) {
+		let line = '\t'+k+'='+edits[k];
+		if (p.fields[k] == null) push(add,line);
+		else p.lines[p.fields[k]] = line;
+	}
+	if (length(add)) p.lines[p.end] = join('\n', add) + '\n' + p.lines[p.end];
+	return join('\n',p.lines);
+}
+function dispatch(method, a) {
+	let spec = schema[method];
+	need(spec && type(a)=='object','input');
+	for (let k in a)
+		need(type(a[k])=='string' && (exists(spec,k) ||
+			(k == 'ubus_rpc_session' && match(a[k],/^[0-9a-f]{32}$/))), 'input');
+	for (let k in spec) need(type(a[k])=='string', 'input');
+	if (method == 'status') return info();
+	if (method == 'logs') return logs();
+	if (method == 'settings') return settings();
+	let lock = lockState();
+	if (method == 'restore') restore();
+	else {
+		need(!fs.lstat(MARK),'recover');
+		let l = serviceLayout(), p = profile();
+		if (method == 'save' || method == 'setInterface')
+			need(a.revision == rev(),'stale');
+		if (method == 'save') {
+			let data = edit(a,p);
+			backup(); atomic(CONF,data,0600);
+		}
+		else if (method == 'setInterface') {
+			need(eligible(a.device),'device');
+			let b = l.binding;
+			l.lines[b.i] = b.before + a.device + b.after;
+			backup(); need(fs.chmod(CONF,0600),'io'); atomic(INIT,join('\n',l.lines),0755);
+		}
+		else {
+			need(method == 'control' && index(['start','stop','restart','enable','disable'],a.action)>=0,'input');
+			backup();
+			if (fs.lstat(CONF).mode != 0600) need(fs.chmod(CONF,0600),'io');
+			need(init(a.action)==0,'service');
+			if (a.action == 'stop') waitService(false,null,null);
+			if (a.action == 'start' || a.action == 'restart')
+				waitService(true,l.binding.device,null);
+		}
+	}
+	let result = {ok:true};
+	if (method == 'save' || method == 'setInterface') result.revision = rev();
+	lock.close(); return result;
+}
+if (ARGV[0]=='list') print(sprintf('%J',schema));
+else {
+	try {
+		need(ARGV[0]=='call' && exists(schema,ARGV[1]),'input');
+		let raw = fs.stdin.read(4097);
+		need(raw && length(raw)<=4096,'input');
+		print(sprintf('%J',dispatch(ARGV[1],json(raw))));
+	}
+	catch (e) { print(sprintf('%J',{ok:false,code:failure,backup:validSnapshot()})); }
+}
