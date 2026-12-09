@@ -35,4 +35,16 @@ echo disposable >/tmp/wired8021x-disposable-lab
 ucode /tmp/integration.uc
 ~~~
 
-测试经本机 ubus 调用实际安装的 RPC 对象。它覆盖配置保留、证书与域名字段、文件权限、日志脱敏、原备份校验和断点恢复。企业网络上的验证还需要实际交换机、CA 和接入授权。
+测试经本机 ubus 调用实际安装的 RPC 对象。v1.0.1-r1 的预期结果为 `PASS 41 checks`。它覆盖配置保留、证书与域名字段、文件权限、日志脱敏、备份校验和恢复。脚本使用临时生成的测试账号和密码。
+
+## 补测实际握手
+
+使用隔离的有线链路和 802.1X 认证端，启用 PEAP/MSCHAPv2 并分配测试账号。将签发认证端证书的测试 CA 和证书中的服务器名称填入插件。逐组重连并记录 `ubus call luci.wired8021x status` 和 `ubus call luci.wired8021x logs`。
+
+| 设置 | 预期结果 |
+| --- | --- |
+| 正确 CA、正确完整域名 | `AUTHENTICATED`、`Authorized` 和 `SUCCESS` |
+| 正确 CA、错误完整域名 | 端口未获授权，事件显示证书校验或 EAP 失败 |
+| 错误 CA、正确完整域名 | 端口未获授权，事件显示证书校验或 EAP 失败 |
+
+在实际网络验收时，使用网络管理员批准的设备和指定 CA。企业交换机的 RADIUS 策略和 WAN DHCP 需要单独核对。
